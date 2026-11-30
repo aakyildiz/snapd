@@ -22,6 +22,8 @@
 #include "mount-support-nvidia.h"
 #include "mount-support.c"
 
+#include "../libsnap-confine-private/test-utils.h"
+
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <sched.h>
@@ -290,6 +292,97 @@ static void test_maybe_bind_mount_managed_ca_certs_dir__returns_mounted_generati
     g_free(tmpdir);
 }
 
+// Mounting the managed CA generation must not stay in the host's shared peer
+// group. The source lives under /var/lib/snapd, which is a shared mount on the
+// host, so a plain MS_BIND inherits that propagation. If the bind is left
+// shared, a subsequent mount on /etc/ssl/certs in the snap namespace (for
+// example a snap layout over it) propagates back and over-mounts the published
+// generation on the host, corrupting the store for every snap. This test makes
+// the source shared, performs the mount, then mounts on the target and checks
+// that nothing propagated back to the source. See SNAPDENG-38144.
+static void test_maybe_bind_mount_managed_ca_certs_dir__does_not_propagate_back(void) {
+    if (geteuid() != 0) {
+        g_test_skip("this test only runs as root");
+        return;
+    }
+
+    g_assert_cmpint(unshare(CLONE_NEWNS), ==, 0);
+    g_assert_cmpint(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), ==, 0);
+
+    char *tmpdir = g_dir_make_tmp("snap-confine-mount-test-XXXXXX", NULL);
+    g_assert_nonnull(tmpdir);
+
+    // Replicate the host layout: the published generation lives under a shared
+    // parent, like /var/lib/snapd on Ubuntu Core.
+    char *published = create_directory_under(tmpdir, "published/gen-1");
+    char *published_parent = g_build_filename(tmpdir, "published", NULL);
+    char *merged = create_symlink_under(tmpdir, "merged", "published/gen-1");
+    char *target = create_directory_under(tmpdir, "scratch/etc/ssl/certs");
+    char *scratch = g_build_filename(tmpdir, "scratch", NULL);
+
+    // Make the generation directory a shared mount point so the bind inherits
+    // its peer group, exactly as on a real host.
+    g_assert_cmpint(mount("tmpfs", published, "tmpfs", 0, NULL), ==, 0);
+    g_assert_cmpint(mount(NULL, published, NULL, MS_SHARED, NULL), ==, 0);
+
+    sc_test_set_managed_ca_dirs(merged, published_parent);
+
+    char *generation = sc_maybe_bind_mount_managed_ca_certs_dir(scratch);
+    g_assert_cmpstr(generation, ==, "gen-1");
+    g_free(generation);
+
+    // Now mount something on the in-namespace target, like a snap layout would.
+    // If the managed-CA bind was left shared, this would propagate back and
+    // over-mount the source generation directory.
+    char *overlay = create_directory_under(tmpdir, "snap-data-certs");
+    g_assert_cmpint(mount("tmpfs", target, "tmpfs", 0, NULL), ==, 0);
+
+    // The source generation must remain a plain (non-over-mounted) mount: the
+    // only thing mounted at it is its own tmpfs from earlier.
+    char *mountinfo_path = g_build_filename("/proc/self/mountinfo", NULL);
+    char *mountinfo = NULL;
+    g_assert_true(g_file_get_contents(mountinfo_path, &mountinfo, NULL, NULL));
+
+    // Count mounts whose mount point is the source generation dir. It must be
+    // exactly one (the tmpfs we mounted to make it shared); a propagated
+    // layout mount would add a second entry with the overlay as its root.
+    guint source_mounts = 0;
+    for (char **line = g_strsplit(mountinfo, "\n", -1); *line != NULL; line++) {
+        // mountinfo field 5 is the mount point.
+        char *copy = g_strdup(*line);
+        char *saveptr = NULL;
+        const char *field = NULL;
+        int n = 0;
+        for (const char *tok = strtok_r(copy, " ", &saveptr); tok != NULL; tok = strtok_r(NULL, " ", &saveptr)) {
+            n++;
+            if (n == 5) {
+                field = tok;
+                break;
+            }
+        }
+        if (field != NULL && g_strcmp0(field, published) == 0) {
+            source_mounts++;
+        }
+        g_free(copy);
+    }
+    g_assert_cmpuint(source_mounts, ==, 1);
+
+    // Detach everything, regardless of stacking order.
+    umount2(target, MNT_DETACH);     // layout tmpfs
+    umount2(target, MNT_DETACH);     // managed-CA bind mount
+    umount2(published, MNT_DETACH);  // the shared tmpfs backing the source
+
+    g_free(mountinfo);
+    g_free(mountinfo_path);
+    g_free(overlay);
+    g_free(scratch);
+    g_free(target);
+    g_free(merged);
+    g_free(published_parent);
+    g_free(published);
+    g_free(tmpdir);
+}
+
 static void test_maybe_bind_mount_managed_ca_certs_dir__missing_destination(void) {
     char *tmpdir = g_dir_make_tmp("snap-confine-mount-test-XXXXXX", NULL);
     g_assert_nonnull(tmpdir);
@@ -337,6 +430,85 @@ static void test_sc_is_mount_point(void) {
     g_assert_false(sc_is_mount_point("/non-existent-path-used-by-mount-support-test"));
 }
 
+#ifdef NVIDIA_MULTIARCH
+// A variant of unsetenv that is compatible with GDestroyNotify
+static void my_unsetenv(const char *k) { unsetenv(k); }
+
+// Write the given version into <dir>/version and point
+// SNAPD_TESTING_NVIDIA_DRIVER_VERSION_FILE at it.
+static void sc_test_set_nvidia_driver_version(const char *dir, const char *version) {
+    char *version_file = g_build_filename(dir, "version", NULL);
+    g_assert_true(g_file_set_contents(version_file, version, -1, NULL));
+    g_assert_cmpint(setenv("SNAPD_TESTING_NVIDIA_DRIVER_VERSION_FILE", version_file, 1), ==, 0);
+    g_test_queue_destroy((GDestroyNotify)my_unsetenv, "SNAPD_TESTING_NVIDIA_DRIVER_VERSION_FILE");
+    g_free(version_file);
+}
+
+// Create an empty regular file under dir, used as the canary library file.
+static void sc_test_touch(const char *dir, const char *name) {
+    char *path = g_build_filename(dir, name, NULL);
+    g_assert_true(g_file_set_contents(path, "", 0, NULL));
+    g_free(path);
+}
+
+static void test_sc_mount_nvidia_is_driver_in_dir__no_driver(void) {
+    char *dir = g_dir_make_tmp("snap-confine-nvidia-test-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_test_queue_free(dir);
+    g_test_queue_destroy((GDestroyNotify)rm_rf_tmp, dir);
+
+    // Point at a version file inside dir that is never created:
+    // sc_probe_nvidia_driver() sees ENOENT and leaves version.major == 0, so
+    // the function reports the driver as absent.
+    char *version_file = g_build_filename(dir, "version", NULL);
+    g_assert_cmpint(setenv("SNAPD_TESTING_NVIDIA_DRIVER_VERSION_FILE", version_file, 1), ==, 0);
+    g_test_queue_destroy((GDestroyNotify)my_unsetenv, "SNAPD_TESTING_NVIDIA_DRIVER_VERSION_FILE");
+    g_free(version_file);
+
+    g_assert_cmpint(sc_mount_nvidia_is_driver_in_dir(dir), ==, 0);
+}
+
+static void test_sc_mount_nvidia_is_driver_in_dir__glcore(void) {
+    char *dir = g_dir_make_tmp("snap-confine-nvidia-test-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_test_queue_free(dir);
+    g_test_queue_destroy((GDestroyNotify)rm_rf_tmp, dir);
+
+    sc_test_set_nvidia_driver_version(dir, "580.178.04\n");
+
+    // A full driver ships libnvidia-glcore.so.<version>.
+    sc_test_touch(dir, "libnvidia-glcore.so.580.178.04");
+
+    g_assert_cmpint(sc_mount_nvidia_is_driver_in_dir(dir), ==, 1);
+}
+
+static void test_sc_mount_nvidia_is_driver_in_dir__compute_only(void) {
+    char *dir = g_dir_make_tmp("snap-confine-nvidia-test-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_test_queue_free(dir);
+    g_test_queue_destroy((GDestroyNotify)rm_rf_tmp, dir);
+
+    sc_test_set_nvidia_driver_version(dir, "580.178.04\n");
+
+    // A compute-only driver ships libcuda.so.<version> but not
+    // libnvidia-glcore.so.<version>.
+    sc_test_touch(dir, "libcuda.so.580.178.04");
+
+    g_assert_cmpint(sc_mount_nvidia_is_driver_in_dir(dir), ==, 1);
+}
+
+static void test_sc_mount_nvidia_is_driver_in_dir__no_matching_library(void) {
+    char *dir = g_dir_make_tmp("snap-confine-nvidia-test-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_test_queue_free(dir);
+    g_test_queue_destroy((GDestroyNotify)rm_rf_tmp, dir);
+
+    sc_test_set_nvidia_driver_version(dir, "580.178.04\n");
+
+    g_assert_cmpint(sc_mount_nvidia_is_driver_in_dir(dir), ==, 0);
+}
+#endif  // ifdef NVIDIA_MULTIARCH
+
 static void __attribute__((constructor)) init(void) {
     g_test_add_func("/mount/get_nextpath/typical", test_get_nextpath__typical);
     g_test_add_func("/mount/get_nextpath/weird", test_get_nextpath__weird);
@@ -352,7 +524,16 @@ static void __attribute__((constructor)) init(void) {
                     test_maybe_bind_mount_managed_ca_certs_dir__destination_symlink);
     g_test_add_func("/mount/maybe_bind_mount_managed_ca_certs_dir/returns_mounted_generation",
                     test_maybe_bind_mount_managed_ca_certs_dir__returns_mounted_generation);
+    g_test_add_func("/mount/maybe_bind_mount_managed_ca_certs_dir/does_not_propagate_back",
+                    test_maybe_bind_mount_managed_ca_certs_dir__does_not_propagate_back);
     g_test_add_func("/mount/maybe_bind_mount_managed_ca_certs_dir/missing_destination",
                     test_maybe_bind_mount_managed_ca_certs_dir__missing_destination);
     g_test_add_func("/mount/sc_is_mount_point", test_sc_is_mount_point);
+#ifdef NVIDIA_MULTIARCH
+    g_test_add_func("/mount/nvidia/is_driver_in_dir/no_driver", test_sc_mount_nvidia_is_driver_in_dir__no_driver);
+    g_test_add_func("/mount/nvidia/is_driver_in_dir/glcore", test_sc_mount_nvidia_is_driver_in_dir__glcore);
+    g_test_add_func("/mount/nvidia/is_driver_in_dir/compute_only", test_sc_mount_nvidia_is_driver_in_dir__compute_only);
+    g_test_add_func("/mount/nvidia/is_driver_in_dir/no_matching_library",
+                    test_sc_mount_nvidia_is_driver_in_dir__no_matching_library);
+#endif  // ifdef NVIDIA_MULTIARCH
 }

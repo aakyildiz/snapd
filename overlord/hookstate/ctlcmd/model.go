@@ -37,6 +37,7 @@ import (
 	"github.com/snapcore/snapd/overlord/snapstate"
 	"github.com/snapcore/snapd/overlord/state"
 	"github.com/snapcore/snapd/snap"
+	"github.com/snapcore/snapd/snap/naming"
 )
 
 var (
@@ -113,7 +114,7 @@ func (c *modelCommand) reportError(format string, a ...any) {
 
 // hasSnapdControlInterface returns true if the requesting snap has the
 // snapd-control plug and only if it is connected as well.
-func (c *modelCommand) hasSnapdControlInterface(st *state.State, snapName string) (bool, error) {
+func (c *modelCommand) hasSnapdControlInterface(st *state.State, instanceName string) (bool, error) {
 	conns, err := ifacestate.ConnectionStates(st)
 	if err != nil {
 		return false, err
@@ -126,7 +127,7 @@ func (c *modelCommand) hasSnapdControlInterface(st *state.State, snapName string
 		if err != nil {
 			return false, err
 		}
-		if connRef.PlugRef.Snap.String() == snapName {
+		if connRef.PlugRef.Snap.String() == instanceName {
 			return true, nil
 		}
 	}
@@ -135,10 +136,10 @@ func (c *modelCommand) hasSnapdControlInterface(st *state.State, snapName string
 
 // getSnapInfoWithPublisher is a helper utility to read the snap.Info for the requesting snap
 // which also fills the publisher information.
-func (c *modelCommand) getSnapInfoWithPublisher(st *state.State, snapName string) (*snap.Info, error) {
+func (c *modelCommand) getSnapInfoWithPublisher(st *state.State, instanceName naming.InstanceName) (*snap.Info, error) {
 	var snapst snapstate.SnapState
-	if err := snapstate.Get(st, snapName, &snapst); err != nil {
-		return nil, fmt.Errorf("failed to get snapstate for snap %s: %v", snapName, err)
+	if err := snapstate.Get(st, instanceName, &snapst); err != nil {
+		return nil, fmt.Errorf("failed to get snapstate for snap %s: %v", instanceName, err)
 	}
 
 	snapInfo, err := snapst.CurrentInfo()
@@ -164,7 +165,7 @@ func (c *modelCommand) checkPermissions(st *state.State, deviceCtx snapstate.Dev
 	if snapInfo.Publisher.ID == deviceCtx.Model().BrandID() {
 		return nil
 	}
-	if conn, err := c.hasSnapdControlInterface(st, snapInfo.SnapName().String()); err != nil {
+	if conn, err := c.hasSnapdControlInterface(st, snapInfo.InstanceName().String()); err != nil {
 		return fmt.Errorf("cannot check for snapd-control interface: %v", err)
 	} else if conn {
 		return nil
@@ -172,8 +173,8 @@ func (c *modelCommand) checkPermissions(st *state.State, deviceCtx snapstate.Dev
 
 	c.reportError("cannot get model assertion for snap %q: "+
 		"must be either a gadget or a kernel snap, from the same publisher as the model "+
-		"or have the snapd-control interface\n", snapInfo.SnapName())
-	return fmt.Errorf("insufficient permissions to get model assertion for snap %q", snapInfo.SnapName())
+		"or have the snapd-control interface\n", snapInfo.InstanceName())
+	return fmt.Errorf("insufficient permissions to get model assertion for snap %q", snapInfo.InstanceName())
 }
 
 // findSerialAssertion is a helper function to find the newest matching serial assertion
@@ -226,7 +227,7 @@ func (c *modelCommand) Execute([]string) error {
 	// We only return an error in case we could not the get the snap.Info
 	// structure, and 'ignore' any error that caused us not to get the store
 	// account publisher
-	snapInfo, err := c.getSnapInfoWithPublisher(st, context.InstanceName().String())
+	snapInfo, err := c.getSnapInfoWithPublisher(st, context.InstanceName())
 	if snapInfo == nil {
 		return err
 	}

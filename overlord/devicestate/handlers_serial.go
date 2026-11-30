@@ -45,6 +45,7 @@ import (
 	"github.com/snapcore/snapd/overlord/hookstate"
 	"github.com/snapcore/snapd/overlord/snapstate"
 	"github.com/snapcore/snapd/overlord/state"
+	"github.com/snapcore/snapd/snap/naming"
 	"github.com/snapcore/snapd/snapdenv"
 	"github.com/snapcore/snapd/strutil"
 	"github.com/snapcore/snapd/timings"
@@ -590,7 +591,7 @@ func (m *DeviceManager) getSerial(t *state.Task, regCtx registrationContext, pri
 	if serial.BrandID() != serial.AuthorityID() {
 		model := regCtx.Model()
 		if !strutil.ListContains(model.SerialAuthority(), serial.AuthorityID()) {
-			return nil, nil, fmt.Errorf("obtained serial assertion is signed by authority %q different from brand %q without model assertion with serial-authority set to to allow for them", serial.AuthorityID(), serial.BrandID())
+			return nil, nil, fmt.Errorf("obtained serial assertion is signed by authority %q different from brand %q without model assertion with serial-authority set to allow for them", serial.AuthorityID(), serial.BrandID())
 		}
 	}
 
@@ -638,7 +639,7 @@ func getSerialRequestConfig(t *state.Task, regCtx registrationContext, client *h
 	// gadget is optional on classic
 	if gadgetName != "" {
 		var gadgetSt snapstate.SnapState
-		if err := snapstate.Get(st, gadgetName, &gadgetSt); err != nil {
+		if err := snapstate.Get(st, naming.InstanceName(gadgetName), &gadgetSt); err != nil {
 			return nil, fmt.Errorf("cannot find gadget snap %q: %v", gadgetName, err)
 		}
 
