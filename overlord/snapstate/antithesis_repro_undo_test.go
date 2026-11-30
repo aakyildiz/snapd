@@ -265,7 +265,7 @@ func (s *snapmgrTestSuite) TestAntithesisFinding11ReRefreshStoreErrorFailsSucces
 	s.settle(c)
 	c.Logf("store SnapAction calls: %d, failed: %d", fstore.calls, fstore.failedCalls)
 
-	for _, name := range []string{"some-snap", "services-snap"} {
+	for _, name := range []naming.InstanceName{"some-snap", "services-snap"} {
 		var snapst snapstate.SnapState
 		c.Assert(snapstate.Get(s.state, name, &snapst), IsNil)
 		c.Logf("%s: current %s, active %v", name, snapst.Current, snapst.Active)
